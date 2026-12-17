@@ -7,7 +7,7 @@ import sys
 import pytest
 
 from asan_triage.cli import main
-from asan_triage.triage import parse_reports, render_text, report_to_dict
+from asan_triage.triage import deduplicate_reports, parse_reports, render_text, report_to_dict
 
 ASAN_HEAP = """\
 =================================================================
@@ -201,4 +201,106 @@ def test_cli_file_json_stdin_and_errors(
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    assert capsys.readouterr().out.strip() == "asan-triage 0.1.0"
+    assert capsys.readouterr().out.strip() == "asan-triage 0.2.0"
+
+
+def test_ubsan_without_column_and_other_sanitizers() -> None:
+    text = """\
+lib.c:8: runtime error: division by zero
+==10==ERROR: HWAddressSanitizer: tag-mismatch on address 0x1 at pc 0x1
+READ of size 4 at 0x1 thread T0
+    #0 0x1 in load /src/a.c:3:1
+==11==WARNING: ThreadSanitizer: data race /src/t.c:9
+==12==WARNING: MemorySanitizer: use-of-uninitialized-value
+"""
+    reports = parse_reports(text)
+    assert [r.sanitizer for r in reports] == [
+        "UndefinedBehaviorSanitizer",
+        "HWAddressSanitizer",
+        "ThreadSanitizer",
+        "MemorySanitizer",
+    ]
+    assert reports[0].location == "lib.c:8"
+    assert [r.severity for r in reports] == ["medium", "high", "medium", "medium"]
+    assert reports[1].kind == "tag-mismatch"
+    assert reports[2].kind == "data race /src/t.c:9"
+    assert reports[3].severity == "medium"
+
+
+def test_leak_byte_and_object_totals() -> None:
+    text = """\
+==5==ERROR: LeakSanitizer: detected memory leaks
+Direct leak of 16 byte(s) in 1 object(s) allocated from:
+    #0 0x1 in malloc (/lib/libasan.so+0x1)
+    #1 0x2 in main /src/leak.c:7:14
+Indirect leak of 8 byte(s) in 2 object(s) allocated from:
+    #0 0x1 in calloc (/lib/libasan.so+0x2)
+    #1 0x2 in main /src/leak.c:8:2
+SUMMARY: AddressSanitizer: 24 byte(s) leaked in 3 allocation(s).
+"""
+    report = parse_reports(text)[0]
+    assert report.leak_bytes == 24
+    assert report.leak_objects == 3
+    rendered = render_text([report])
+    assert "leak: 24 bytes in 3 object(s)" in rendered
+    data = report_to_dict([report])["reports"][0]
+    assert data["leak_bytes"] == 24
+    assert data["leak_objects"] == 3
+    assert data["fingerprint"] == report.fingerprint
+
+
+def test_dedup_merges_same_fingerprint() -> None:
+    other_pid = ASAN_HEAP.replace("==1234==", "==9999==")
+    reports = parse_reports(ASAN_HEAP + other_pid + ASAN_UAF)
+    assert len(reports) == 3
+    merged = deduplicate_reports(reports)
+    assert len(merged) == 2
+    assert merged[0].occurrences == 2
+    assert merged[1].occurrences == 1
+    rendered = render_text(merged)
+    assert "heap-buffer-overflow (AddressSanitizer) x2" in rendered
+    data = report_to_dict(merged)
+    assert data["reports"][0]["occurrences"] == 2
+
+
+def test_multi_file_directory_strict_and_dedup_cli(
+    tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    logs = tmp_path / "logs"
+    nested = logs / "run2"
+    nested.mkdir(parents=True)
+    (logs / "run1.log").write_text(ASAN_HEAP, encoding="utf-8")
+    (nested / "run2.log").write_text(ASAN_HEAP.replace("==1234==", "==4321=="), encoding="utf-8")
+    (logs / "noise.log").write_text("plain output\n", encoding="utf-8")
+    (logs / ".hidden").write_text(ASAN_UAF, encoding="utf-8")
+
+    assert main([str(logs)]) == 0
+    out = capsys.readouterr().out
+    assert "run1.log" in out and "run2.log" in out and "noise.log" in out
+    assert ".hidden" not in out
+    assert "total reports: 2 (high=2, medium=0, low=0)" in out
+
+    assert main([str(logs), "--strict"]) == 1
+    capsys.readouterr()
+
+    assert main([str(logs), "--dedup"]) == 0
+    out = capsys.readouterr().out
+    assert "x2" in out
+    assert "total reports: 1 (high=1, medium=0, low=0)" in out
+
+    assert main([str(logs), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["file_count"] == 3
+    assert data["report_count"] == 2
+
+
+def test_fuzz_random_log_text_never_crashes() -> None:
+    import random
+
+    rng = random.Random(7)
+    alphabet = "abc0123456789:=#[]()/\\ \t\n-+x._"
+    for _ in range(300):
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 240)))
+        reports = parse_reports(text)
+        merged = deduplicate_reports(reports)
+        assert len(merged) <= len(reports)

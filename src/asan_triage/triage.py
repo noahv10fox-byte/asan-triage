@@ -1,7 +1,8 @@
-"""Parse AddressSanitizer, LeakSanitizer and UBSan text reports."""
+"""Parse AddressSanitizer, LeakSanitizer, UBSan and related text reports."""
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections import Counter
 from dataclasses import dataclass, field
@@ -10,7 +11,7 @@ from typing import Any
 HEADER_RE = re.compile(
     r"^==(?P<pid>\d+)==(?:ERROR|WARNING): (?P<sanitizer>[A-Za-z]+Sanitizer): (?P<rest>.*)$"
 )
-UBSAN_RE = re.compile(r"^(?P<location>[^:\n]+:\d+:\d+): runtime error: (?P<message>.+)$")
+UBSAN_RE = re.compile(r"^(?P<location>[^:\n]+:\d+(?::\d+)?): runtime error: (?P<message>.+)$")
 ACCESS_RE = re.compile(
     r"^\s*(?P<op>READ|WRITE) of size (?P<size>\d+) at (?P<address>0x[0-9a-fA-F]+)"
     r" thread (?P<thread>T\d+)\s*$"
@@ -19,7 +20,18 @@ FRAME_RE = re.compile(
     r"^\s*#(?P<index>\d+)\s+0x[0-9a-fA-F]+\s+in\s+(?P<func>\S+)(?:\s+(?P<loc>.+?))?\s*$"
 )
 REGION_RE = re.compile(r"^(?P<address>0x[0-9a-fA-F]+) is located (?P<detail>.+)$")
-LEAK_RE = re.compile(r"^(?:Direct|Indirect) leak of .+$")
+LEAK_RE = re.compile(
+    r"^(?P<leak_kind>Direct|Indirect) leak of (?P<bytes>\d+) byte\(s\) in "
+    r"(?P<objects>\d+) object\(s\)"
+)
+SEVERITY_BY_SANITIZER = {
+    "AddressSanitizer": "high",
+    "HWAddressSanitizer": "high",
+    "ThreadSanitizer": "medium",
+    "MemorySanitizer": "medium",
+    "LeakSanitizer": "medium",
+    "UndefinedBehaviorSanitizer": "medium",
+}
 
 
 @dataclass
@@ -42,16 +54,29 @@ class Report:
     summary: str = ""
     location: str | None = None
     context: str | None = None
+    leak_bytes: int | None = None
+    leak_objects: int | None = None
     frames: list[Frame] = field(default_factory=list)
     allocation_frames: list[Frame] = field(default_factory=list)
     free_frames: list[Frame] = field(default_factory=list)
+    occurrences: int = 1
+
+    @property
+    def fingerprint(self) -> str:
+        top = self.frames[0] if self.frames else None
+        parts = [
+            self.sanitizer,
+            self.kind,
+            top.function if top else "",
+            top.location if top and top.location else "",
+            self.location or "",
+        ]
+        return hashlib.sha1("\x00".join(parts).encode("utf-8")).hexdigest()[:12]
 
 
 def _severity(sanitizer: str, kind: str) -> str:
-    if sanitizer == "AddressSanitizer":
-        return "high"
-    if sanitizer in {"LeakSanitizer", "UndefinedBehaviorSanitizer"}:
-        return "medium"
+    if sanitizer in SEVERITY_BY_SANITIZER:
+        return SEVERITY_BY_SANITIZER[sanitizer]
     if kind == "memory-leak":
         return "medium"
     return "low"
@@ -88,10 +113,14 @@ def _report_to_dict(report: Report) -> dict[str, Any]:
         "kind": report.kind,
         "severity": report.severity,
         "pid": report.pid,
+        "fingerprint": report.fingerprint,
+        "occurrences": report.occurrences,
         "access": access,
         "summary": report.summary,
         "location": report.location,
         "context": report.context,
+        "leak_bytes": report.leak_bytes,
+        "leak_objects": report.leak_objects,
         "top_frame": _frame_to_dict(report.frames[0]) if report.frames else None,
         "allocation_site": (
             _frame_to_dict(report.allocation_frames[0]) if report.allocation_frames else None
@@ -101,6 +130,22 @@ def _report_to_dict(report: Report) -> dict[str, Any]:
         "allocation_frames": [_frame_to_dict(frame) for frame in report.allocation_frames],
         "free_frames": [_frame_to_dict(frame) for frame in report.free_frames],
     }
+
+
+def deduplicate_reports(reports: list[Report]) -> list[Report]:
+    """Merge reports with the same fingerprint, keeping first-seen order."""
+
+    merged: dict[str, Report] = {}
+    order: list[str] = []
+    for report in reports:
+        key = report.fingerprint
+        existing = merged.get(key)
+        if existing is None:
+            merged[key] = report
+            order.append(key)
+        else:
+            existing.occurrences += report.occurrences
+    return [merged[key] for key in order]
 
 
 def report_to_dict(reports: list[Report]) -> dict[str, Any]:
@@ -132,12 +177,15 @@ def render_text(reports: list[Report]) -> str:
         f"low={counts.get('low', 0)})"
     ]
     for number, report in enumerate(reports, start=1):
-        lines.append(f"{number}. [{report.severity}] {report.kind} ({report.sanitizer})")
+        suffix = f" x{report.occurrences}" if report.occurrences > 1 else ""
+        lines.append(f"{number}. [{report.severity}] {report.kind} ({report.sanitizer}){suffix}")
         if report.access_op is not None:
             lines.append(
                 f"   access: {report.access_op} {report.access_size} bytes at "
                 f"{report.access_address} (thread {report.thread or 'unknown'})"
             )
+        if report.leak_bytes is not None:
+            lines.append(f"   leak: {report.leak_bytes} bytes in {report.leak_objects} object(s)")
         lines.append(f"   summary: {report.summary}")
         if report.location:
             lines.append(f"   location: {report.location}")
@@ -201,7 +249,7 @@ def parse_reports(text: str) -> list[Report]:
             continue
 
         report = reports[-1]
-        if "allocated by thread" in line:
+        if "allocated by thread" in line or "previously allocated by thread" in line:
             mode = "allocation"
             continue
         if "freed by thread" in line:
@@ -223,8 +271,11 @@ def parse_reports(text: str) -> list[Report]:
         if region:
             report.context = line
             continue
-        if LEAK_RE.match(line):
+        leak = LEAK_RE.match(line)
+        if leak:
             report.context = line
+            report.leak_bytes = (report.leak_bytes or 0) + int(leak.group("bytes"))
+            report.leak_objects = (report.leak_objects or 0) + int(leak.group("objects"))
             mode = "frames"
             continue
 
