@@ -11,6 +11,10 @@ from typing import Any
 HEADER_RE = re.compile(
     r"^==(?P<pid>\d+)==(?:ERROR|WARNING): (?P<sanitizer>[A-Za-z]+Sanitizer): (?P<rest>.*)$"
 )
+BARE_HEADER_RE = re.compile(
+    r"^(?:WARNING: |ERROR: )?(?P<sanitizer>ThreadSanitizer|MemorySanitizer|LeakSanitizer): "
+    r"(?P<rest>.*)$"
+)
 UBSAN_RE = re.compile(r"^(?P<location>[^:\n]+:\d+(?::\d+)?): runtime error: (?P<message>.+)$")
 ACCESS_RE = re.compile(
     r"^\s*(?P<op>READ|WRITE) of size (?P<size>\d+) at (?P<address>0x[0-9a-fA-F]+)"
@@ -219,6 +223,24 @@ def parse_reports(text: str) -> list[Report]:
                     kind=kind,
                     severity=_severity(sanitizer, kind),
                     pid=int(header.group("pid")),
+                    summary=f"{sanitizer}: {kind}",
+                )
+            )
+            mode = "frames"
+            continue
+
+        bare = BARE_HEADER_RE.match(line)
+        if bare and not line.startswith("SUMMARY:"):
+            rest = bare.group("rest").strip()
+            sanitizer = bare.group("sanitizer")
+            kind = _kind_from_header(rest)
+            if not rest or rest.startswith("data race") or rest.startswith("use-of-uninitialized"):
+                kind = rest or kind
+            reports.append(
+                Report(
+                    sanitizer=sanitizer,
+                    kind=kind,
+                    severity=_severity(sanitizer, kind),
                     summary=f"{sanitizer}: {kind}",
                 )
             )

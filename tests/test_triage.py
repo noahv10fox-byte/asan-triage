@@ -201,7 +201,7 @@ def test_cli_file_json_stdin_and_errors(
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    assert capsys.readouterr().out.strip() == "asan-triage 0.2.0"
+    assert capsys.readouterr().out.strip() == "asan-triage 0.3.0"
 
 
 def test_ubsan_without_column_and_other_sanitizers() -> None:

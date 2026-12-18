@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 
-_Version: 0.2.0_
+_Version: 0.3.0_
 
 `asan-triage` reads sanitizer logs offline and turns them into a compact
 triage list: sanitizer, bug kind, severity, faulting access, stack frames,
@@ -110,6 +110,32 @@ cat asan.log | asan-triage - --dedup
 - **Summary**: a `SUMMARY:` line replaces the report summary and stops frame
   collection; other lines are ignored.
 
+## CI integration (0.3.0)
+
+The audit can run as a CI gate:
+
+```sh
+# SARIF 2.1.0 for code scanning dashboards
+asan-triage asan.log --format sarif > asan-triage.sarif
+
+# Gate only on high findings, hide low findings from reports
+asan-triage asan.log --fail-on high --min-severity medium
+
+# Accept current findings, then fail only on new ones
+asan-triage asan.log --write-baseline baseline.json
+asan-triage asan.log --baseline baseline.json --fail-on medium
+
+# Suppress accepted findings with a code and an optional path glob
+printf 'weak-setting sysctl.d/*\n' > .auditignore
+asan-triage asan.log --ignore .auditignore --fail-on high
+```
+
+`--fail-on` accepts `none`, `low`, `medium` or `high`; `--strict` still means
+"fail on any finding". `--format` accepts `text`, `json` or `sarif`, and
+`--json` remains an alias for JSON. Baseline files store stable fingerprints
+built from the rule code and message, not line numbers. `.auditignore` lines
+use `<code> [path-glob]` and `#` comments.
+
 ## Limits
 
 - This is a text parser for common LLVM/GCC sanitizer output, not a symbolizer.
@@ -132,6 +158,9 @@ cat asan.log | asan-triage - --dedup
   merged, and two crashes in different PIDs of the same bug are merged.
 - Directory scans read every regular non-hidden file, including unrelated
   logs; those simply contribute zero reports.
+
+- - Bare sanitizer headers have no PID, so `pid` is `null`; severity still comes
+  from the sanitizer class. Stack symbolization is not performed.
 
 ## Development
 
